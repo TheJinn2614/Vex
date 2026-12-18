@@ -1,0 +1,8 @@
+# vex repo hygiene. Box data (creds/flags/VPN) lives in your CTF folders,
+# which are NOT inside this repo, so nothing sensitive should ever land here.
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*~
+.DS_Store

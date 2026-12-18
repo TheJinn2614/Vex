@@ -1,0 +1,112 @@
+# vex
+
+A command-line swiss-army knife for the **tedious chores** of a CTF
+(HackTheBox / TryHackMe style). It spins up listeners, upgrades shells, serves
+files, remembers the target IP and scaffolds your notes - the repetitive stuff
+you do on every single box.
+
+**vex does not solve, exploit, or hack anything for you.** That's the whole
+point: it automates the chores so you can spend your brain on the actual
+challenge. Every command it runs is printed before it runs, so you stay in
+control and keep learning the underlying tools.
+
+- Pure **Python standard library** - no `pip install`, runs on a bare Ubuntu.
+- **Linux only.** Built for an attacker VM (tested on Ubuntu + Terminator).
+
+---
+
+## Install
+
+### One-liner (fast)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TheJinn2614/vex/main/install.sh | bash
+```
+
+This downloads vex to `~/.local/vex` and symlinks the `vex` command into
+`~/.local/bin`. If that directory isn't on your `PATH`, the installer tells you
+the one line to add to `~/.bashrc`.
+
+> Piping a remote script into `bash` runs code you haven't read. Fine for your
+> own repo; use the manual path below if you'd rather read it first.
+
+### Manual (read it first)
+
+```bash
+git clone https://github.com/TheJinn2614/vex.git
+cd vex
+less vex          # read the whole thing, it's one file
+./install.sh      # installs from the clone (no download)
+```
+
+---
+
+## Usage
+
+Run these in a normal terminal. `cd` to wherever you keep your CTF work first.
+
+```bash
+vex new blackbox 10.10.10.5   # make a room folder + set it as the current box
+vex use blackbox              # switch back to an existing box later
+vex ip                        # print your VPN (tun0) IP
+vex scan                      # run your nmap preset against the current box
+vex serve [port]              # host the current folder + print the wget line
+vex payload [port] [type]     # print reverse-shell one-liners, IP/port filled
+vex loot creds admin:hunter2  # file a finding under a category in loot.md
+vex listen [port]             # the shell catcher + manager cockpit
+```
+
+`vex new` creates a folder **right where you are** containing `writeup.md`,
+`nmap.md` and `loot.md`, and records the box as "current". Every other command
+reads that, so you never retype the IP. The IP lives in a tiny `.vex` file
+inside each room, so switching boxes never loses it.
+
+### The cockpit (`vex listen`)
+
+`vex listen 4444` **becomes** the cockpit: that terminal is now vex and stays
+busy until you quit, so run your other `vex` commands in a **separate
+Terminator pane.**
+
+- A shell connects → you're dropped straight into it, raw, like `nc`.
+- Press **`Ctrl+B`** → pop out to the `vex>` prompt (your keys never leak into
+  the victim shell).
+- Another shell lands while you're busy → a bell, and it shows up in `list`.
+
+At the `vex>` prompt (type the commands bare, no `vex`):
+
+```
+list              show the session table
+use <sid>         attach to a shell
+back              re-enter the shell you escaped from
+upgrade           magic-upgrade the active shell to a full PTY
+tag <sid> <name>  name a session (e.g. tag 1 root)
+info <sid>        details for one session
+log [on|off]      transcript of the active session into the room folder
+kill <sid|dead>   close a session, or prune dead ones
+quit              leave the cockpit (closes all shells)
+```
+
+### Magic upgrade
+
+`upgrade` turns a dumb shell into a real PTY - tab-completion, arrow keys, a
+`Ctrl+C` that kills the remote command instead of your shell. It probes the
+target for `python3` → `python` → `script` (and tells you which it used), sets
+`TERM` and the terminal size, and re-sizes automatically if you resize the
+pane. No `Ctrl+Z`/`fg` dance, because vex already holds the socket.
+
+---
+
+## Config
+
+One INI file at `~/.config/vex/config`, created on first run from
+[`config.default`](config.default). Edit it to change the nmap preset, default
+ports, the VPN interface name, and to add your own payloads - everything uses
+`{ip}` / `{port}` placeholders, no code changes needed.
+
+State (the current box) lives at `~/.local/state/vex/state`.
+
+---
+
+## License
+
+MIT - see [LICENSE](LICENSE).
