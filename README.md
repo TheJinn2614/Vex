@@ -54,6 +54,9 @@ vex serve [port]              # host the current folder + print the wget line
 vex payload [port] [type]     # print reverse-shell one-liners, IP/port filled
 vex loot creds admin:hunter2  # file a finding under a category in loot.md
 vex listen [port]             # the shell catcher + manager cockpit
+vex host add box.htb          # add an /etc/hosts entry for the current box
+vex done                      # finish a box: clear its /etc/hosts entries
+vex doctor                    # check your box has the tools vex needs
 ```
 
 `vex new` creates a folder **right where you are** containing `writeup.md`,
@@ -79,6 +82,8 @@ list              show the session table
 use <sid>         attach to a shell
 back              re-enter the shell you escaped from
 upgrade           magic-upgrade the active shell to a full PTY
+upload <l> [r]    send a local file to the active shell
+download <r> [l]  pull a file off the active shell
 tag <sid> <name>  name a session (e.g. tag 1 root)
 info <sid>        details for one session
 log [on|off]      transcript of the active session into the room folder
@@ -93,6 +98,24 @@ quit              leave the cockpit (closes all shells)
 target for `python3` → `python` → `script` (and tells you which it used), sets
 `TERM` and the terminal size, and re-sizes automatically if you resize the
 pane. No `Ctrl+Z`/`fg` dance, because vex already holds the socket.
+
+### File transfer
+
+From `vex>`, `upload ./linpeas.sh /tmp` pushes a local file to the active
+shell and `download /etc/passwd` pulls one back (into the room folder by
+default). It base64s through the shell over the socket vex already holds, so
+unlike `serve` it needs no second connection or listener - handy when the
+target's outbound traffic is filtered. Slower than `serve` for big files;
+needs `base64` on the target (nearly always present).
+
+### Hosts and finishing a box
+
+`vex host add blackbox.htb` adds the entry to `/etc/hosts` using the current
+box's IP, tagged so vex can find its own lines later. `vex host rm` /
+`vex host list` manage them; vex only ever touches lines it tagged, never your
+hand-added ones. `vex done` wraps up a box by clearing its hosts entries - it
+never deletes your notes. `vex doctor` is a read-only check that your attacker
+box has the tools vex uses.
 
 ---
 

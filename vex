@@ -9,6 +9,9 @@ import os
 import re
 import sys
 import time
+import base64
+import select
+import shutil
 import socket
 import fcntl
 import struct
@@ -370,6 +373,121 @@ def cmd_loot(args):
     banner()
     info(green(f"loot[{cat}] += ") + text)
 
+def shq(p):
+    # single-quote a path for the shell
+    return "'" + p.replace("'", "'\\''") + "'"
+
+# === commands: /etc/hosts ==================================================
+# vex tags every line it adds (# vex:<box>) and only ever touches tagged
+# lines, so cleanup is surgical and hand-added entries are never disturbed.
+
+HOSTS_FILE = "/etc/hosts"
+
+def _host_tag(name):
+    return f"# vex:{name}"
+
+def _hosts_read():
+    try:
+        return open(HOSTS_FILE).read().splitlines()
+    except OSError as e:
+        die(f"cannot read {HOSTS_FILE}: {e}")
+
+def _hosts_write(lines):
+    # Write directly if we can; only reach for sudo when we must (sudo prompts
+    # for the password itself, which is the user's confirmation).
+    data = ("\n".join(lines).rstrip("\n") + "\n").encode()
+    if os.access(HOSTS_FILE, os.W_OK):
+        with open(HOSTS_FILE, "wb") as f:
+            f.write(data)
+    else:
+        show_cmd(f"sudo tee {HOSTS_FILE}")
+        subprocess.run(["sudo", "tee", HOSTS_FILE],
+                       input=data, stdout=subprocess.DEVNULL)
+
+def _hosts_clear(name):
+    tag = _host_tag(name)
+    lines = _hosts_read()
+    keep = [l for l in lines if tag not in l]
+    removed = len(lines) - len(keep)
+    if removed:
+        show_cmd(f"update {HOSTS_FILE}: drop {removed} line(s) tagged '{tag}'")
+        _hosts_write(keep)
+    return removed
+
+def cmd_host(args):
+    if not args or args[0] not in ("add", "rm", "remove", "clear", "list"):
+        die("usage: vex host add <hostname> [ip] | vex host rm | vex host list")
+    sub = args[0]
+    name, ip, path = current_box()
+    banner()
+    if sub == "add":
+        if len(args) < 2:
+            die("usage: vex host add <hostname> [ip]")
+        host = args[1]
+        ipaddr = args[2] if len(args) > 2 else ip
+        if not ipaddr:
+            die(f"no IP for '{name}'. Give one: vex host add {host} <ip>")
+        line = f"{ipaddr}\t{host}\t{_host_tag(name)}"
+        show_cmd(f"add to {HOSTS_FILE}: {line}")
+        _hosts_write(_hosts_read() + [line])
+        info(green("added ") + f"{host} -> {ipaddr}")
+    elif sub == "list":
+        tag = _host_tag(name)
+        hits = [l for l in _hosts_read() if tag in l]
+        if hits:
+            for l in hits:
+                info("  " + l)
+        else:
+            info(dim(f"no vex entries for {name}"))
+    else:
+        n = _hosts_clear(name)
+        info(green(f"removed {n} line(s)") if n else dim("nothing to remove"))
+
+# === commands: finish a box ================================================
+
+def cmd_done(args):
+    # Clean up what vex put OUTSIDE the room folder. Never deletes notes.
+    name, ip, path = current_box()
+    banner()
+    n = _hosts_clear(name)
+    done = (f"cleared {n} /etc/hosts line(s); " if n else "") + \
+           f"notes kept in {path or name}"
+    info(green(f"done with {name}: ") + done)
+
+# === command: doctor =======================================================
+
+_DOCTOR_TOOLS = [
+    ("nmap",    "nmap",     "vex scan"),
+    ("socat",   "socat",    "upgrade fallback"),
+    ("script",  "bsdutils", "upgrade fallback"),
+    ("python3", "python3",  "upgrade, serve"),
+    ("base64",  "coreutils","upload / download"),
+    ("curl",    "curl",     "install one-liner"),
+]
+
+def cmd_doctor(args):
+    cfg = load_config()
+    print(bold("vex doctor") + dim("  (read-only - changes nothing)\n"))
+    print("tools:")
+    for b, pkg, why in _DOCTOR_TOOLS:
+        if shutil.which(b):
+            print(f"  {green('ok')}  {b:<9} {dim('(' + why + ')')}")
+        else:
+            print(f"  {red('--')}  {b:<9} {red('missing: apt install ' + pkg)}")
+    print("network:")
+    iface = cfg["net"]["interface"]
+    vip = iface_ip(iface)
+    if vip:
+        print(f"  {green('ok')}  {iface:<9} {dim(vip)}")
+    else:
+        print(f"  {red('--')}  {iface:<9} {red('down - connect your VPN')}")
+    print("setup:")
+    binp = os.path.expanduser("~/.local/bin")
+    onpath = binp in os.environ.get("PATH", "").split(":")
+    print(f"  {green('ok') if onpath else red('--')}  PATH      "
+          + (dim("~/.local/bin present") if onpath else red("~/.local/bin not on PATH")))
+    print(f"  {green('ok')}  config    {dim(CONFIG_FILE)}")
+
 # === the shell manager / cockpit ===========================================
 # vex holds every socket and sits between the keyboard and the remote shells
 # (pwncat/msfconsole-style, not tmux). `vex listen` becomes the cockpit.
@@ -660,6 +778,10 @@ class Cockpit:
             self.cmd_log(args)
         elif cmd == "upgrade":
             self.cmd_upgrade(args)
+        elif cmd == "upload":
+            self.cmd_upload(args)
+        elif cmd == "download":
+            self.cmd_download(args)
         else:
             self.out(f"unknown: {cmd}  (try `help`)\n")
         self.print_prompt()
@@ -682,6 +804,8 @@ class Cockpit:
             "  use <sid>         attach to a shell (raw)\n"
             "  back              re-enter the shell you escaped from\n"
             "  upgrade           magic-upgrade the active shell to a PTY\n"
+            "  upload <l> [r]    send a local file to the active shell\n"
+            "  download <r> [l]  pull a file off the active shell\n"
             "  tag <sid> <name>  name a session\n"
             "  info <sid>        details for one session\n"
             "  log [on|off]      transcript for the active session\n"
@@ -876,6 +1000,134 @@ class Cockpit:
             if sess.alive and sess.upgraded:
                 self._resend_size(sess)
 
+    # File transfer over the existing socket (base64 through the shell) - no
+    # second connection or listener, so it works even when the target can't
+    # reach back out. Slower than `serve` for big files.
+    def _active_session(self):
+        if self.active is None or self.active not in self.sessions:
+            return None
+        s = self.sessions[self.active]
+        return s if s.alive else None
+
+    def _xfer_drain(self, sock):
+        # discard whatever the shell echoed while we were sending
+        while select.select([sock], [], [], 0)[0]:
+            if not sock.recv(65536):
+                break
+
+    def _xfer_read(self, sock, marker, timeout=20):
+        sock.settimeout(timeout)
+        data = b""
+        try:
+            while marker not in data:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            pass
+        finally:
+            try: sock.settimeout(None)
+            except OSError: pass
+        return data
+
+    def cmd_upload(self, args):
+        s = self._active_session()
+        if not s:
+            self.out("no active session - `use <sid>` first\n")
+            return
+        if not args:
+            self.out("usage: upload <local> [remote]\n")
+            return
+        local = os.path.expanduser(args[0])
+        if not os.path.isfile(local):
+            self.out(f"no such file: {local}\n")
+            return
+        remote = args[1] if len(args) > 1 else "/tmp/" + os.path.basename(local)
+        blob = base64.b64encode(open(local, "rb").read())
+        size = os.path.getsize(local)
+        tmp = "/tmp/.vex_xfer"
+        tag = int(time.time())
+        marker = b"VEXUP%d" % tag       # what the target prints
+        echo_m = b'VEXUP""%d' % tag     # what we send - the "" makes the echoed
+                                        # command never contain `marker` itself
+        sock = s.sock
+        self.out(f"uploading {size} bytes -> {remote} ...\n")
+        try:
+            sock.sendall(b"stty -echo 2>/dev/null; : > %s\n" % tmp.encode())
+            step = 2048
+            for i in range(0, len(blob), step):
+                sock.sendall(b"printf %%s '%s' >> %s\n" % (blob[i:i + step], tmp.encode()))
+                self._xfer_drain(sock)
+            sock.sendall(b"base64 -d %s > %s && rm -f %s && wc -c < %s; "
+                         b"stty echo 2>/dev/null; echo %s\n"
+                         % (tmp.encode(), shq(remote).encode(), tmp.encode(),
+                            shq(remote).encode(), echo_m))
+            resp = self._xfer_read(sock, marker)
+        except OSError as e:
+            self.out(red(f"upload failed: {e}\n"))
+            return
+        # the marker also appears in the echoed command, so split on its LAST
+        # occurrence to isolate the real wc output
+        nums = re.findall(rb"(\d+)", resp.rsplit(marker, 1)[0])
+        got = int(nums[-1]) if nums else None
+        if got == size:
+            self.out(green(f"done - {size} bytes verified on target\n"))
+        elif got is not None:
+            self.out(red(f"size mismatch: sent {size}, target has {got}\n"))
+        else:
+            self.out(red("sent, but couldn't verify (is base64 on the target?)\n"))
+
+    def cmd_download(self, args):
+        s = self._active_session()
+        if not s:
+            self.out("no active session - `use <sid>` first\n")
+            return
+        if not args:
+            self.out("usage: download <remote> [local]\n")
+            return
+        remote = args[0]
+        local = args[1] if len(args) > 1 \
+            else os.path.join(self.box_path or ".", os.path.basename(remote))
+        local = os.path.expanduser(local)
+        t = int(time.time())
+        start = b"VEXDA%d" % t          # printed by the target
+        end = b"VEXDB%d" % t
+        echo_s = b'VEXDA""%d' % t       # sent (the "" keeps them out of the echo)
+        echo_e = b'VEXDB""%d' % t
+        sock = s.sock
+        self.out(f"downloading {remote} ...\n")
+        try:
+            sock.sendall(b"stty -echo 2>/dev/null; echo %s; base64 %s 2>/dev/null; "
+                         b"echo %s; stty echo 2>/dev/null\n"
+                         % (echo_s, shq(remote).encode(), echo_e))
+            resp = self._xfer_read(sock, end)
+        except OSError as e:
+            self.out(red(f"download failed: {e}\n"))
+            return
+        # markers echo back inside the command too; take the data between the
+        # LAST start and the end that follows it
+        try:
+            body = resp.rsplit(start, 1)[-1].split(end, 1)[0]
+        except IndexError:
+            self.out(red("no data (missing file or no base64 on target?)\n"))
+            return
+        try:
+            data = base64.b64decode(b"".join(body.split()), validate=False)
+        except Exception:
+            self.out(red("decode failed - target output wasn't clean base64\n"))
+            return
+        if not data:
+            self.out(red("empty or missing file on target\n"))
+            return
+        try:
+            with open(local, "wb") as f:
+                f.write(data)
+        except OSError as e:
+            self.out(red(f"could not write {local}: {e}\n"))
+            return
+        self.out(green(f"saved {len(data)} bytes -> {local}\n"))
+
 
 def cmd_listen(args):
     cfg = load_config()
@@ -898,6 +1150,9 @@ COMMANDS = {
     "payload": cmd_payload,
     "loot":    cmd_loot,
     "listen":  cmd_listen,
+    "host":    cmd_host,
+    "done":    cmd_done,
+    "doctor":  cmd_doctor,
 }
 
 USAGE = """vex - CTF chore automation (stdlib only, Linux only)
@@ -910,6 +1165,10 @@ USAGE = """vex - CTF chore automation (stdlib only, Linux only)
   vex payload [port]    print reverse-shell one-liners (filled with your IP)
   vex loot [cat] <txt>  append a finding to loot.md under a category
   vex listen [port]     shell catcher + manager cockpit (Ctrl+B = cockpit)
+  vex host add <h> [ip] add a /etc/hosts entry for the current box
+  vex host rm|list      remove / list this box's /etc/hosts entries
+  vex done              finish a box: clean up its /etc/hosts entries
+  vex doctor            check your box for the tools vex needs
 
 Config: ~/.config/vex/config    State: ~/.local/state/vex/state
 """
