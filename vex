@@ -518,13 +518,16 @@ def cmd_doctor(args):
 # vex holds every socket and sits between the keyboard and the remote shells
 # (pwncat/msfconsole-style, not tmux). `vex listen` becomes the cockpit.
 #   attached = keystrokes go raw to the active shell
-#   command  = Ctrl+B pressed, now at the vex> prompt (cooked)
+#   command  = Ctrl+B pressed, now at the vex> prompt (a built-in line editor:
+#              history, arrows, Tab-completion, Ctrl-A/E/U/K/W)
 # One selector loop watches the listen socket, stdin and every shell socket,
-# so new shells can land while you're in one.
+# so new shells can land while you're in one - even at the prompt.
 
 ESC_KEY = b"\x02"          # Ctrl+B: pop out of a shell to the vex> prompt
 _PROMPT_RE = re.compile(rb"([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)")
 _BUF_CAP = 256 * 1024      # cap pre-attach buffer per session
+_CMDS = ["list", "use", "back", "upgrade", "upload", "download",
+         "tag", "info", "log", "kill", "quit", "help"]
 
 
 def _ago(ts):
@@ -558,6 +561,12 @@ class Cockpit:
         self.next_sid = 1
         self.active = None         # sid we're attached to / last used
         self.attached = False      # True = passing keystrokes to a shell
+        # smart vex> prompt: line buffer, cursor, history, split-escape stash
+        self.cmd_buf = ""
+        self.cmd_pos = 0
+        self.history = []
+        self.hist_idx = 0
+        self._pending = b""
         self.sel = selectors.DefaultSelector()
         self.stdin_fd = sys.stdin.fileno()
         self.orig_termios = termios.tcgetattr(self.stdin_fd)
@@ -585,7 +594,10 @@ class Cockpit:
         os.write(1, b"\a")
 
     def out(self, text):
-        # Write a cockpit message safely regardless of tty mode.
+        # Write a cockpit message. At the vex> prompt, wipe the prompt line
+        # first so the message lands clean; callers redraw the prompt after.
+        if not self.attached:
+            os.write(1, b"\r\x1b[K")
         os.write(1, text.replace("\n", "\r\n").encode())
 
     # --- lifecycle ---------------------------------------------------------
@@ -595,9 +607,11 @@ class Cockpit:
         self.srv.setblocking(False)
         self.sel.register(self.srv, selectors.EVENT_READ, data="srv")
         self.sel.register(self.stdin_fd, selectors.EVENT_READ, data="stdin")
+        self.term_raw()
         label = f" [{self.box_name}]" if self.box_name else ""
-        print(green(f"vex cockpit{label}") + dim(f"  listening on 0.0.0.0:{self.port}"))
-        print(dim("  waiting for a shell. Ctrl+B = cockpit, `help` for commands."))
+        self.out(green(f"vex cockpit{label}")
+                 + dim(f"  listening on 0.0.0.0:{self.port}\n"))
+        self.out(dim("  waiting for a shell. Ctrl+B = cockpit, `help` for commands.\n"))
         # Resize the pane -> re-send the size to an upgraded shell's PTY.
         try:
             signal.signal(signal.SIGWINCH, self._on_winch)
@@ -630,11 +644,241 @@ class Cockpit:
         except OSError: pass
         print()
 
+    # --- the vex> line editor ---------------------------------------------
+    # Raw mode, so we draw and edit the line ourselves. Keeps the selector
+    # loop live: shells still land while you type.
+    def _prompt_str(self):
+        tag = f"({self.box_name})" if self.box_name else ""
+        return bold(f"vex{tag}> ")
+
+    def _render(self):
+        # Redraw the whole line from column 0, then park the cursor.
+        os.write(1, b"\r\x1b[K")
+        os.write(1, (self._prompt_str() + self.cmd_buf).encode())
+        tail = len(self.cmd_buf) - self.cmd_pos
+        if tail > 0:
+            os.write(1, b"\x1b[%dD" % tail)
+
     def print_prompt(self):
+        # Fresh, empty prompt (after a command, or when entering command mode).
         if not self.attached:
-            tag = f"({self.box_name})" if self.box_name else ""
-            sys.stdout.write(bold(f"vex{tag}> "))
-            sys.stdout.flush()
+            self.cmd_buf = ""
+            self.cmd_pos = 0
+            self.hist_idx = len(self.history)
+            self._render()
+
+    def _prompt_refresh(self):
+        # Redraw the in-progress line (after async output, e.g. a new catch).
+        if not self.attached:
+            self._render()
+
+    def _insert(self, s):
+        self.cmd_buf = self.cmd_buf[:self.cmd_pos] + s + self.cmd_buf[self.cmd_pos:]
+        self.cmd_pos += len(s)
+        self._render()
+
+    def _backspace(self):
+        if self.cmd_pos > 0:
+            self.cmd_buf = self.cmd_buf[:self.cmd_pos - 1] + self.cmd_buf[self.cmd_pos:]
+            self.cmd_pos -= 1
+            self._render()
+        else:
+            self.bell()
+
+    def _delete_forward(self):
+        if self.cmd_pos < len(self.cmd_buf):
+            self.cmd_buf = self.cmd_buf[:self.cmd_pos] + self.cmd_buf[self.cmd_pos + 1:]
+            self._render()
+
+    def _cursor_left(self):
+        if self.cmd_pos > 0:
+            self.cmd_pos -= 1
+            self._render()
+
+    def _cursor_right(self):
+        if self.cmd_pos < len(self.cmd_buf):
+            self.cmd_pos += 1
+            self._render()
+
+    def _cursor_home(self):
+        self.cmd_pos = 0
+        self._render()
+
+    def _cursor_end(self):
+        self.cmd_pos = len(self.cmd_buf)
+        self._render()
+
+    def _kill_line(self):
+        self.cmd_buf = ""
+        self.cmd_pos = 0
+        self._render()
+
+    def _kill_to_end(self):
+        self.cmd_buf = self.cmd_buf[:self.cmd_pos]
+        self._render()
+
+    def _del_word(self):
+        i = j = self.cmd_pos
+        while j > 0 and self.cmd_buf[j - 1] == " ":
+            j -= 1
+        while j > 0 and self.cmd_buf[j - 1] != " ":
+            j -= 1
+        self.cmd_buf = self.cmd_buf[:j] + self.cmd_buf[i:]
+        self.cmd_pos = j
+        self._render()
+
+    def _clear_screen(self):
+        os.write(1, b"\x1b[2J\x1b[H")
+        self._render()
+
+    def _cancel(self):
+        os.write(1, b"^C\r\n")
+        self.cmd_buf = ""
+        self.cmd_pos = 0
+        self.hist_idx = len(self.history)
+        self._render()
+
+    def _hist_prev(self):
+        if self.hist_idx > 0:
+            self.hist_idx -= 1
+            self.cmd_buf = self.history[self.hist_idx]
+            self.cmd_pos = len(self.cmd_buf)
+            self._render()
+        else:
+            self.bell()
+
+    def _hist_next(self):
+        if self.hist_idx < len(self.history) - 1:
+            self.hist_idx += 1
+            self.cmd_buf = self.history[self.hist_idx]
+        else:
+            self.hist_idx = len(self.history)
+            self.cmd_buf = ""
+        self.cmd_pos = len(self.cmd_buf)
+        self._render()
+
+    def _complete(self):
+        left = self.cmd_buf[:self.cmd_pos]
+        tokens = left.split(" ")
+        if len(tokens) <= 1:
+            self._apply_completion(tokens[0] if tokens else "",
+                                   [c for c in _CMDS if c.startswith(tokens[0])])
+            return
+        cmd, word = tokens[0].lower(), tokens[-1]
+        if cmd in ("use", "kill", "tag", "info"):
+            cands = [str(s) for s in sorted(self.sessions) if str(s).startswith(word)]
+            if cmd == "kill" and "dead".startswith(word):
+                cands.append("dead")
+            self._apply_completion(word, cands)
+        elif cmd in ("upload", "download") and len(tokens) == 2:
+            self._complete_path(word)
+        else:
+            self.bell()
+
+    def _complete_path(self, word):
+        d, base = os.path.dirname(word), os.path.basename(word)
+        try:
+            entries = os.listdir(os.path.expanduser(d) if d else ".")
+        except OSError:
+            self.bell()
+            return
+        cands = []
+        for e in entries:
+            if e.startswith(base):
+                full = os.path.join(d, e) if d else e
+                cands.append(full + ("/" if os.path.isdir(os.path.expanduser(full)) else ""))
+        self._apply_completion(word, cands)
+
+    def _apply_completion(self, prefix, cands):
+        if not cands:
+            self.bell()
+            return
+        if len(cands) == 1:
+            comp = cands[0]
+            self._insert(comp[len(prefix):] + ("" if comp.endswith("/") else " "))
+            return
+        common = os.path.commonprefix(cands)
+        if len(common) > len(prefix):
+            self._insert(common[len(prefix):])
+        else:
+            self.out("\n" + "  ".join(cands) + "\n")
+            self._prompt_refresh()
+
+    def _submit(self):
+        line = self.cmd_buf.strip()
+        os.write(1, b"\r\n")
+        self.cmd_buf = ""
+        self.cmd_pos = 0
+        if line and (not self.history or self.history[-1] != line):
+            self.history.append(line)
+        self.hist_idx = len(self.history)
+        if not self.handle_command(line):
+            return False
+        if not self.attached:
+            self.print_prompt()
+        return True
+
+    def _edit_feed(self, data):
+        # Turn raw stdin bytes at the vex> prompt into edits. ESC sequences may
+        # split across reads, so stash an unfinished one for next time.
+        data = self._pending + data
+        self._pending = b""
+        i, n = 0, len(data)
+        while i < n:
+            b = data[i]
+            if b == 0x1b:                       # ESC: a CSI sequence?
+                if i + 1 >= n:
+                    self._pending = data[i:]; break
+                if data[i + 1] == 0x5b:         # '['
+                    j = i + 2
+                    while j < n and not (0x40 <= data[j] <= 0x7e):
+                        j += 1
+                    if j >= n:
+                        self._pending = data[i:]; break
+                    self._csi(data[j], data[i + 2:j])
+                    i = j + 1
+                    continue
+                i += 2                          # ESC + something: skip both
+                continue
+            if b in (0x0d, 0x0a):               # Enter
+                if not self._submit():
+                    return False
+            elif b == 0x09:                     # Tab
+                self._complete()
+            elif b in (0x7f, 0x08):             # Backspace
+                self._backspace()
+            elif b == 0x01:                     # Ctrl-A
+                self._cursor_home()
+            elif b == 0x05:                     # Ctrl-E
+                self._cursor_end()
+            elif b == 0x15:                     # Ctrl-U
+                self._kill_line()
+            elif b == 0x0b:                     # Ctrl-K
+                self._kill_to_end()
+            elif b == 0x17:                     # Ctrl-W
+                self._del_word()
+            elif b == 0x0c:                     # Ctrl-L
+                self._clear_screen()
+            elif b == 0x03:                     # Ctrl-C: clear the line
+                self._cancel()
+            elif b == 0x04:                     # Ctrl-D on empty line: quit
+                if not self.cmd_buf:
+                    os.write(1, b"\r\n")
+                    return False
+            elif 0x20 <= b < 0x7f:              # printable
+                self._insert(chr(b))
+            i += 1
+        return True
+
+    def _csi(self, final, params):
+        if final == 0x41:   self._hist_prev()       # Up
+        elif final == 0x42: self._hist_next()       # Down
+        elif final == 0x43: self._cursor_right()    # Right
+        elif final == 0x44: self._cursor_left()     # Left
+        elif final == 0x48: self._cursor_home()     # Home
+        elif final == 0x46: self._cursor_end()      # End
+        elif final == 0x7e and params == b"3":      # Delete
+            self._delete_forward()
 
     # --- accepting new shells ---------------------------------------------
     def on_accept(self):
@@ -657,7 +901,7 @@ class Cockpit:
             self.bell()             # busy: just a bell + show up in `list`
             if not self.attached:
                 self.out(f"\n[+] session {sid} from {addr[0]}:{addr[1]} (in `list`)\n")
-                self.print_prompt()
+                self._prompt_refresh()
 
     # --- data from a shell -------------------------------------------------
     def on_sock(self, sid):
@@ -706,9 +950,10 @@ class Cockpit:
             else:
                 self._send(self.active, data)
             return True
-        # command mode: cooked terminal gives us a whole line
-        line = data.decode(errors="replace").strip()
-        return self.handle_command(line)
+        # command mode: the line editor turns these bytes into edits
+        if not data:
+            return False
+        return self._edit_feed(data)
 
     def _send(self, sid, data):
         sess = self.sessions.get(sid)
@@ -735,8 +980,7 @@ class Cockpit:
 
     def detach(self):
         self.attached = False
-        self.term_cooked()
-        self.out("\n")
+        os.write(1, b"\r\n")
         self.print_prompt()
 
     def mark_dead(self, sid):
@@ -754,7 +998,6 @@ class Cockpit:
             sess.logfile = None
         if self.active == sid and self.attached:
             self.attached = False
-            self.term_cooked()
             self.out(f"\n[!] session {sid} died\n")
             self.print_prompt()
         elif not self.attached:
@@ -776,7 +1019,6 @@ class Cockpit:
     # --- the vex> command set ---------------------------------------------
     def handle_command(self, line):
         if not line:
-            self.print_prompt()
             return True
         parts = line.split()
         cmd, args = parts[0].lower(), parts[1:]
@@ -810,7 +1052,6 @@ class Cockpit:
             self.cmd_download(args)
         else:
             self.out(f"unknown: {cmd}  (try `help`)\n")
-        self.print_prompt()
         return True
 
     def _sid_arg(self, args):
@@ -838,6 +1079,7 @@ class Cockpit:
             "  kill <sid|dead>   close a session / prune dead ones\n"
             "  quit              leave the cockpit (closes all shells)\n"
             "  Ctrl+B            (inside a shell) pop back here\n"
+            "prompt: Tab completes, Up/Down history, Ctrl-A/E/U/K/W edit.\n"
         )
 
     def cmd_list(self):

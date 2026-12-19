@@ -91,6 +91,10 @@ kill <sid|dead>   close a session, or prune dead ones
 quit              leave the cockpit (closes all shells)
 ```
 
+The prompt is a real line editor: **Tab** completes commands, session ids and
+local paths; **Up/Down** walk history; **Ctrl-A/E/U/K/W** and the arrow keys
+edit the line. Shells keep landing while you type.
+
 ### Magic upgrade
 
 `upgrade` turns a dumb shell into a real PTY - tab-completion, arrow keys, a
