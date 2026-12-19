@@ -40,4 +40,30 @@ case ":$PATH:" in
     ;;
 esac
 
-say "done. Try:  vex --help"
+# Shell completion: pre-generate the scripts (no python cost at shell startup)
+# and source them from the user's rc. Idempotent - safe to re-run on update.
+"$DEST/vex" completion bash > "$DEST/completion.bash" 2>/dev/null || true
+"$DEST/vex" completion zsh  > "$DEST/completion.zsh"  2>/dev/null || true
+
+enable_completion() {
+  local shell="$1" rc="$2"
+  if grep -q "vex shell completion" "$rc" 2>/dev/null; then
+    return 0
+  fi
+  {
+    printf '\n# vex shell completion\n'
+    printf '[ -f "$HOME/.local/vex/completion.%s" ] && source "$HOME/.local/vex/completion.%s"\n' \
+      "$shell" "$shell"
+  } >> "$rc"
+  say "enabled $shell completion in $rc"
+}
+
+touch "$HOME/.bashrc"
+enable_completion bash "$HOME/.bashrc"
+case "${SHELL:-}" in *zsh) is_zsh=1 ;; *) is_zsh=0 ;; esac
+if [ -f "$HOME/.zshrc" ] || [ "$is_zsh" = 1 ]; then
+  touch "$HOME/.zshrc"
+  enable_completion zsh "$HOME/.zshrc"
+fi
+
+say "done. Try:  vex --help   (completion kicks in in a new shell)"

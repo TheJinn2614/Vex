@@ -23,9 +23,10 @@ control and keep learning the underlying tools.
 curl -fsSL https://raw.githubusercontent.com/TheJinn2614/vex/main/install.sh | bash
 ```
 
-This downloads vex to `~/.local/vex` and symlinks the `vex` command into
-`~/.local/bin`. If that directory isn't on your `PATH`, the installer tells you
-the one line to add to `~/.bashrc`.
+This downloads vex to `~/.local/vex`, symlinks the `vex` command into
+`~/.local/bin`, and sets up shell completion (sourced from your `~/.bashrc`, and
+`~/.zshrc` if you use zsh). If `~/.local/bin` isn't on your `PATH`, the installer
+tells you the one line to add. Completion kicks in in a new shell.
 
 > Piping a remote script into `bash` runs code you haven't read. Fine for your
 > own repo; use the manual path below if you'd rather read it first.
@@ -140,8 +141,9 @@ argument shows the priority and which one's active.
 
 ### Shell completion
 
-`vex completion` prints a completion script for subcommands, box names and
-interface names. Enable it once:
+The installer sets this up for you, so Tab-completion of subcommands, box names
+and interface names works out of the box. If you ever need to wire it up by
+hand, `vex completion` prints the script:
 
 ```bash
 # bash (~/.bashrc)
