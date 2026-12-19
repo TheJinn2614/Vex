@@ -582,6 +582,89 @@ def cmd_doctor(args):
           + (dim("~/.local/bin present") if onpath else red("~/.local/bin not on PATH")))
     print(f"  {green('ok')}  config    {dim(CONFIG_FILE)}")
 
+# === command: status =======================================================
+
+def cmd_status(args):
+    cfg = load_config()
+    cur = load_state()["current"]
+    name = cur.get("name")
+    iface, aip = active_iface(cfg)
+    attack = (cyan(aip) + dim(f"  ({iface})")) if aip else red("no interface up")
+
+    def row(label, val):
+        print(f"  {dim(label.ljust(8))} {val}")
+
+    print(bold("vex status"))
+    if not name:
+        print(dim("  no current box - start one: vex new <name> [ip]"))
+        row("attack", attack)
+        return
+    path = cur.get("path") or ""
+    target = cur.get("ip") or ""
+    nmap_file = os.path.join(path or ".", "nmap.md")
+    ports = set()
+    if os.path.exists(nmap_file):
+        with open(nmap_file, errors="replace") as f:
+            for line in f:
+                m = _PORT_RE.match(line.strip())
+                if m:
+                    ports.add((m.group(1), m.group(2)))
+    tag = _host_tag(name)
+    try:
+        hosts = [l.split()[1] for l in open(HOSTS_FILE).read().splitlines()
+                 if tag in l and len(l.split()) >= 2]
+    except OSError:
+        hosts = []
+    files = [f for f in ("writeup.md", "loot.md", "nmap.md")
+             if os.path.exists(os.path.join(path or ".", f))]
+
+    row("box", bold(name) + (dim("  " + path) if path else ""))
+    row("target", cyan(target) if target else dim("none set"))
+    row("attack", attack)
+    if not os.path.exists(nmap_file):
+        row("ports", dim("not scanned   (vex scan)"))
+    elif ports:
+        row("ports", green(f"{len(ports)} open") + dim("   (vex ports)"))
+    else:
+        row("ports", dim("scanned, none open"))
+    row("hosts", ", ".join(hosts) if hosts else dim("none"))
+    row("files", "  ".join(files) if files else dim("none"))
+
+# === command: shell completion =============================================
+
+_COMPLETION = r'''_vex() {
+  local cur cword
+  cur="${COMP_WORDS[COMP_CWORD]}"; cword=$COMP_CWORD
+  local cmds="new use ip iface scan ports serve payload loot listen host done doctor status completion help"
+  if [ "$cword" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ); return
+  fi
+  case "${COMP_WORDS[1]}" in
+    use)
+      local rooms=""; for d in */; do [ -e "${d}.vex" ] && rooms="$rooms ${d%/}"; done
+      [ -z "$rooms" ] && rooms="$(compgen -d -- "$cur")"
+      COMPREPLY=( $(compgen -W "$rooms" -- "$cur") ) ;;
+    iface)
+      COMPREPLY=( $(compgen -W "$(ls /sys/class/net 2>/dev/null)" -- "$cur") ) ;;
+    host)
+      [ "$cword" -eq 2 ] && COMPREPLY=( $(compgen -W "add rm list" -- "$cur") ) ;;
+    loot)
+      [ "$cword" -eq 2 ] && COMPREPLY=( $(compgen -W "creds hashes users misc" -- "$cur") ) ;;
+    completion)
+      [ "$cword" -eq 2 ] && COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ) ;;
+  esac
+}
+complete -F _vex vex
+'''
+
+def cmd_completion(args):
+    shell = args[0].lower() if args else "bash"
+    if shell not in ("bash", "zsh"):
+        die("usage: vex completion [bash|zsh]")
+    if shell == "zsh":
+        print("autoload -U +X bashcompinit && bashcompinit")
+    sys.stdout.write(_COMPLETION)
+
 # === the shell manager / cockpit ===========================================
 # vex holds every socket and sits between the keyboard and the remote shells
 # (pwncat/msfconsole-style, not tmux). `vex listen` becomes the cockpit.
@@ -1518,6 +1601,8 @@ COMMANDS = {
     "host":    cmd_host,
     "done":    cmd_done,
     "doctor":  cmd_doctor,
+    "status":  cmd_status,
+    "completion": cmd_completion,
 }
 
 USAGE = """vex - CTF chore automation (stdlib only, Linux only)
@@ -1536,6 +1621,8 @@ USAGE = """vex - CTF chore automation (stdlib only, Linux only)
   vex host rm|list      remove / list this box's /etc/hosts entries
   vex done              finish a box: clean up its /etc/hosts entries
   vex doctor            check your box for the tools vex needs
+  vex status            one-glance summary of the current box
+  vex completion [sh]   print a shell-completion script (bash|zsh)
 
 Config: ~/.config/vex/config    State: ~/.local/state/vex/state
 """

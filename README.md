@@ -2,8 +2,8 @@
 
 A command-line swiss-army knife for the **tedious chores** of a CTF
 (HackTheBox / TryHackMe style). It spins up listeners, upgrades shells, serves
-files, remembers the target IP and scaffolds your notes - the repetitive stuff
-you do on every single box.
+files, moves loot, summarizes your scans, remembers the target IP and scaffolds
+your notes - the repetitive stuff you do on every single box.
 
 **vex does not solve, exploit, or hack anything for you.** That's the whole
 point: it automates the chores so you can spend your brain on the actual
@@ -59,12 +59,16 @@ vex listen [port]             # the shell catcher + manager cockpit
 vex host add box.htb          # add an /etc/hosts entry for the current box
 vex done                      # finish a box: clear its /etc/hosts entries
 vex doctor                    # check your box has the tools vex needs
+vex status                    # one-glance summary of the current box
+vex completion bash           # print a shell-completion script (bash|zsh)
 ```
 
 `vex new` creates a folder **right where you are** containing `writeup.md`,
 `nmap.md` and `loot.md`, and records the box as "current". Every other command
 reads that, so you never retype the IP. The IP lives in a tiny `.vex` file
-inside each room, so switching boxes never loses it.
+inside each room, so switching boxes never loses it. `vex status` sums up the
+current box - target, your attack IP, open-port count, hosts entries and room
+files - in one glance.
 
 ### The cockpit (`vex listen`)
 
@@ -126,14 +130,36 @@ hand-added ones. `vex done` wraps up a box by clearing its hosts entries - it
 never deletes your notes. `vex doctor` is a read-only check that your attacker
 box has the tools vex uses.
 
+### Network interface
+
+`vex` picks your attack IP from an ordered list of interfaces (default
+`tun0, ens33`): the first one that's up wins, else it falls back to any
+non-loopback interface. When several are up and you want a specific one,
+`vex iface tun0` pins it to the front (saved to config); `vex iface` with no
+argument shows the priority and which one's active.
+
+### Shell completion
+
+`vex completion` prints a completion script for subcommands, box names and
+interface names. Enable it once:
+
+```bash
+# bash (~/.bashrc)
+source <(vex completion bash)
+
+# zsh (~/.zshrc)
+source <(vex completion zsh)
+```
+
 ---
 
 ## Config
 
 One INI file at `~/.config/vex/config`, created on first run from
 [`config.default`](config.default). Edit it to change the nmap preset, default
-ports, the VPN interface name, and to add your own payloads - everything uses
-`{ip}` / `{port}` placeholders, no code changes needed.
+ports, the interface priority list (or set it live with `vex iface`), and to add
+your own payloads - everything uses `{ip}` / `{port}` placeholders, no code
+changes needed.
 
 State (the current box) lives at `~/.local/state/vex/state`.
 
