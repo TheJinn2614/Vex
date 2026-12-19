@@ -48,8 +48,10 @@ Run these in a normal terminal. `cd` to wherever you keep your CTF work first.
 ```bash
 vex new blackbox 10.10.10.5   # make a room folder + set it as the current box
 vex use blackbox              # switch back to an existing box later
-vex ip                        # print your VPN (tun0) IP
+vex ip                        # print your attack IP (tun0, else ens33, else any up)
+vex iface [name]              # show interface priority, or pin one to the front
 vex scan                      # run your nmap preset against the current box
+vex ports                     # tidy table of open ports from the room's nmap.md
 vex serve [port]              # host the current folder + print the wget line
 vex payload [port] [type]     # print reverse-shell one-liners, IP/port filled
 vex loot creds admin:hunter2  # file a finding under a category in loot.md
@@ -87,13 +89,16 @@ download <r> [l]  pull a file off the active shell
 tag <sid> <name>  name a session (e.g. tag 1 root)
 info <sid>        details for one session
 log [on|off]      transcript of the active session into the room folder
-kill <sid|dead>   close a session, or prune dead ones
+kill <sid|dead|all> close a session, prune dead ones, or kill every one
+clear             clear the screen
 quit              leave the cockpit (closes all shells)
 ```
 
 The prompt is a real line editor: **Tab** completes commands, session ids and
 local paths; **Up/Down** walk history; **Ctrl-A/E/U/K/W** and the arrow keys
-edit the line. Shells keep landing while you type.
+edit the line. Shells keep landing while you type. The prompt shows the active
+session (`vex(box)[2]>`), and attaching to a shell clears the screen and prints
+a one-line banner so you always know where you are.
 
 ### Magic upgrade
 
