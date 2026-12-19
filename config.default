@@ -1,8 +1,10 @@
 # vex config - edit freely. Everything uses {ip} and {port} placeholders.
 
 [net]
-# Your VPN interface. HTB/THM is usually tun0. Change if yours differs.
-interface = tun0
+# Interfaces to use, in priority order. VPN (tun0) first, LAN (ens33) as a
+# fallback when OpenVPN is down. First one with an IPv4 wins; if none match,
+# vex falls back to any non-loopback interface that's up.
+interface = tun0, ens33
 
 [ports]
 listen = 4444

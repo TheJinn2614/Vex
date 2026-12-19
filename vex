@@ -61,8 +61,10 @@ DEFAULT_CONFIG = """\
 # vex config - edit freely. Everything uses {ip} and {port} placeholders.
 
 [net]
-# Your VPN interface. HTB/THM is usually tun0. Change if yours differs.
-interface = tun0
+# Interfaces to use, in priority order. VPN (tun0) first, LAN (ens33) as a
+# fallback when OpenVPN is down. First one with an IPv4 wins; if none match,
+# vex falls back to any non-loopback interface that's up.
+interface = tun0, ens33
 
 [ports]
 listen = 4444
@@ -211,6 +213,25 @@ def iface_ip(ifname):
     finally:
         s.close()
 
+def iface_list(cfg):
+    raw = cfg["net"]["interface"]
+    return [x.strip() for x in raw.replace(",", " ").split() if x.strip()]
+
+def active_iface(cfg):
+    # First configured interface with an IPv4; else any non-loopback that's up.
+    # Returns (name, ip) or (None, None).
+    for name in iface_list(cfg):
+        ip = iface_ip(name)
+        if ip:
+            return name, ip
+    for _, name in socket.if_nameindex():
+        if name == "lo":
+            continue
+        ip = iface_ip(name)
+        if ip:
+            return name, ip
+    return None, None
+
 # === commands: box setup ===================================================
 
 def cmd_new(args):
@@ -252,13 +273,13 @@ def cmd_use(args):
 
 def cmd_ip(args):
     cfg = load_config()
-    iface = cfg["net"]["interface"]
-    ip = iface_ip(iface)
+    iface, ip = active_iface(cfg)
     if ip:
-        info(ip)
+        info(ip + dim(f"  ({iface})"))
     else:
-        die(f"no IPv4 on '{iface}'. Are you connected to the VPN? "
-            f"(change the interface in {CONFIG_FILE})")
+        tried = ", ".join(iface_list(cfg))
+        die(f"no IPv4 on any of: {tried}. Are you connected to the VPN? "
+            f"(edit the interface list in {CONFIG_FILE})")
 
 def cmd_scan(args):
     name, ip, path = current_box()
@@ -279,13 +300,13 @@ def cmd_scan(args):
 # === commands: helpers =====================================================
 
 def _tun_ip_or_placeholder(cfg):
-    # (ip, ok). VPN down -> a visible placeholder so you can't paste a
+    # (ip, ok). No interface up -> a visible placeholder so you can't paste a
     # half-filled command.
-    iface = cfg["net"]["interface"]
-    ip = iface_ip(iface)
+    iface, ip = active_iface(cfg)
     if ip:
         return ip, True
-    return f"<{iface}-ip>", False
+    first = iface_list(cfg)[0] if iface_list(cfg) else "iface"
+    return f"<{first}-ip>", False
 
 def cmd_serve(args):
     cfg = load_config()
@@ -475,12 +496,17 @@ def cmd_doctor(args):
         else:
             print(f"  {red('--')}  {b:<9} {red('missing: apt install ' + pkg)}")
     print("network:")
-    iface = cfg["net"]["interface"]
-    vip = iface_ip(iface)
-    if vip:
-        print(f"  {green('ok')}  {iface:<9} {dim(vip)}")
+    for name in iface_list(cfg):
+        ip = iface_ip(name)
+        if ip:
+            print(f"  {green('ok')}  {name:<9} {dim(ip)}")
+        else:
+            print(f"  {red('--')}  {name:<9} {red('down')}")
+    active, aip = active_iface(cfg)
+    if aip:
+        print(f"  {dim('->  using ' + active + ' ' + aip)}")
     else:
-        print(f"  {red('--')}  {iface:<9} {red('down - connect your VPN')}")
+        print(f"  {red('--')}  {'active':<9} {red('no interface up - connect your VPN')}")
     print("setup:")
     binp = os.path.expanduser("~/.local/bin")
     onpath = binp in os.environ.get("PATH", "").split(":")
@@ -1159,7 +1185,7 @@ USAGE = """vex - CTF chore automation (stdlib only, Linux only)
 
   vex new <name> [ip]   create a room folder + set it current
   vex use <name>        switch the current box
-  vex ip                print your VPN interface IP
+  vex ip                print your attack IP (tun0, else ens33, else any up)
   vex scan              run the nmap preset against the current box
   vex serve [port]      host the current folder over HTTP (+ wget line)
   vex payload [port]    print reverse-shell one-liners (filled with your IP)
