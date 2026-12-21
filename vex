@@ -136,6 +136,13 @@ def set_current(name, ip, path):
     st["current"] = {"name": name, "ip": ip or "", "path": path}
     save_state(st)
 
+def clear_current():
+    # Forget which box is active. The room folder and its .vex (IP) stay put,
+    # so `vex use <name>` brings it all back.
+    st = load_state()
+    st["current"] = {}
+    save_state(st)
+
 # Each room stores its IP in a hidden .vex file, so `use` restores it and
 # switching boxes never loses it.
 def room_meta_path(path):
@@ -539,6 +546,7 @@ def cmd_done(args):
     name, ip, path = current_box()
     banner()
     n = _hosts_clear(name)
+    clear_current()   # check out of the box; status goes back to "no current box"
     done = (f"cleared {n} /etc/hosts line(s); " if n else "") + \
            f"notes kept in {path or name}"
     info(green(f"done with {name}: ") + done)
