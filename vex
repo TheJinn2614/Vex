@@ -1129,7 +1129,7 @@ class Cockpit:
         # Clear the screen and show a one-line banner, so a switched-to shell
         # starts clean and you still know which session you're in.
         who = sess.user_host or f"{sess.addr[0]}:{sess.addr[1]}"
-        state = "PTY" if sess.upgraded else "raw"
+        state = "PTY" if sess.upgraded else "raw - `upgrade` for a PTY"
         tagstr = f"  [{sess.tag}]" if sess.tag else ""
         os.write(1, b"\x1b[2J\x1b[H")
         os.write(1, (dim(f"-- session {sid}  {who}  {state}{tagstr} --") + "\r\n").encode())
@@ -1347,33 +1347,59 @@ class Cockpit:
         ("script",  b"script -qc /bin/bash /dev/null\n"),
     ]
 
+    def _spawner(self, name):
+        for n, payload in self.PTY_SPAWNERS:
+            if n == name:
+                return n, payload
+        return None
+
     def _probe_spawners(self, sess):
         # Ask the target which spawners exist. Returns the set found, or None
         # if the shell didn't answer in time.
-        marker = b"__VEX_%d__" % int(time.time())
+        #
+        # Same echo-defense as the transfer helpers: if the target echoes our
+        # input, the command line comes back too. With a plain marker the read
+        # loop stopped on that echoed line (it already held the marker) before
+        # the real results arrived, so we parsed nothing and reported "none" on
+        # boxes that actually had script. The `""` keeps the real marker out of
+        # the echoed copy, and we parse only the region before it.
+        tag = int(time.time())
+        marker = b"VEXPROBE%d" % tag        # what the target prints
+        echo_m = b'VEXPROBE""%d' % tag      # what we send
         sess.sock.sendall(
+            b"stty -echo 2>/dev/null; "
             b"for b in python3 python script socat; do "
-            b"command -v $b >/dev/null 2>&1 && echo $b; done; echo " + marker + b"\n")
-        sess.sock.settimeout(4.0)
-        data = b""
-        try:
-            while marker not in data:
-                chunk = sess.sock.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-        except OSError:
-            pass
-        finally:
-            try: sess.sock.settimeout(None)
-            except OSError: pass
+            b"command -v $b >/dev/null 2>&1 && echo $b; done; "
+            b"echo %s; stty echo 2>/dev/null\n" % echo_m)
+        data = self._xfer_read(sess.sock, marker, timeout=4)
         if marker not in data:
             return None
+        region = data.rsplit(marker, 1)[0]
         found = set()
         for tool in (b"python3", b"python", b"script", b"socat"):
-            if re.search(rb"(?m)^" + tool + rb"\s*$", data):
+            if re.search(rb"(?m)^" + tool + rb"\s*$", region):
                 found.add(tool.decode())
         return found
+
+    def _verify_pty(self, sess):
+        # After a spawn attempt, ask the target what its tty is. Returns "pty"
+        # (real PTY), "notty" (still raw), or "unknown" (couldn't tell).
+        tag = int(time.time())
+        marker = b"VEXTTY%d" % tag
+        echo_m = b'VEXTTY""%d' % tag
+        try:
+            sess.sock.sendall(b" tty 2>/dev/null; echo %s\n" % echo_m)
+        except OSError:
+            return "unknown"
+        resp = self._xfer_read(sess.sock, marker, timeout=4)
+        if marker not in resp:
+            return "unknown"
+        region = resp.rsplit(marker, 1)[0]
+        if b"/dev/pts" in region or b"/dev/tty" in region:
+            return "pty"
+        if b"not a tty" in region:
+            return "notty"
+        return "unknown"
 
     def cmd_upgrade(self, args):
         if self.active is None or self.active not in self.sessions:
@@ -1389,23 +1415,28 @@ class Cockpit:
 
         self.out("probing target for a PTY spawner...\n")
         found = self._probe_spawners(sess)
-        if found is None:
-            self.out(red("probe got no reply") +
-                     " - the shell may be mid-command. Try again, or upgrade "
-                     "manually. Session left as raw.\n")
-            return
 
+        # Use the best spawner the probe actually saw, if any.
         chosen = None
-        for name, payload in self.PTY_SPAWNERS:
-            if name in found:
-                chosen = (name, payload)
-                break
-        if not chosen:
-            extra = ("  socat is present - a socat upgrade needs a second "
-                     "connection and is manual for now.\n") if "socat" in found else ""
-            self.out(red("no usable PTY spawner on target ") +
-                     f"(found: {', '.join(sorted(found)) or 'none'}).\n" + extra)
-            return
+        if found:
+            for name, payload in self.PTY_SPAWNERS:
+                if name in found:
+                    chosen = (name, payload)
+                    break
+
+        # Nothing usable detected (or no reply). `script` ships with util-linux
+        # and is on nearly every Linux host - often where python isn't - so try
+        # it anyway and confirm with tty. A miss is harmless: we stay raw.
+        blind = chosen is None
+        if blind:
+            chosen = self._spawner("script")
+            if found is None:
+                self.out(dim("probe got no reply; trying script anyway...\n"))
+            else:
+                extra = (" (socat was seen, but it needs a second connection"
+                         " - manual for now)") if "socat" in found else ""
+                self.out(dim("no spawner detected; trying script anyway...%s\n"
+                             % extra))
 
         name, payload = chosen
         rows, cols = self.winsize()
@@ -1419,6 +1450,17 @@ class Cockpit:
         time.sleep(0.4)  # let the PTY shell come up
         sess.sock.sendall(b" export TERM=xterm-256color\n")
         sess.sock.sendall(b" stty rows %d cols %d\n" % (rows, cols))
+
+        # Confirm it took. For a detected spawner we trust the probe unless tty
+        # clearly says otherwise (busybox etc. may lack `tty`); for a blind try
+        # we need positive proof before claiming a PTY.
+        verdict = self._verify_pty(sess)
+        if verdict == "notty" or (blind and verdict != "pty"):
+            self.out(red(f"could not confirm a PTY on the target (tried {name}).")
+                     + " Session left as raw - upgrade manually if needed.\n")
+            self.print_prompt()
+            return
+
         sess.upgraded = True
         sess.shell = "bash"
         self.out(green(f"session {sess.sid} upgraded (PTY, {name}). Dropping in.\n"))
